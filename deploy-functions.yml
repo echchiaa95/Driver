@@ -1,0 +1,106 @@
+# نشر دوال Edge فقط، بلا لمس قاعدة البيانات.
+# يحتاج سرّين فقط: SUPABASE_ACCESS_TOKEN و SUPABASE_PROJECT_REF.
+# مفصول عن deploy-supabase.yml لأن الترحيلات مطبَّقة بيد صاحب المشروع، وإعادة db push تفشل.
+name: deploy-functions
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "supabase/functions/**"
+      - "supabase/config.toml"
+      - ".github/workflows/deploy-functions.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: functions-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # المشروع قد يكون في الجذر، أو داخل مجلد، أو داخل zip مرفوع كما هو (GitHub لا يفكّ الضغط).
+      - name: حدد مجلد المشروع
+        id: proj
+        run: |
+          set -euo pipefail
+          dir="."
+          if [ ! -f package.json ]; then
+            zipf="$(ls -1t *.zip 2>/dev/null | head -1 || true)"
+            if [ -n "$zipf" ]; then
+              echo "وجدت أرشيفًا في الجذر: $zipf (الأحدث) — أستخرجه."
+              rm -rf .ci-project && mkdir -p .ci-project
+              unzip -q "$zipf" -d .ci-project
+            fi
+            found="$(find . -maxdepth 4 -name package.json -not -path '*/node_modules/*' -not -path './.git/*' -printf '%h\n' 2>/dev/null | sort -u | head -1)"
+            if [ -n "$found" ]; then dir="$found"; fi
+          fi
+          if [ ! -d "$dir/supabase/functions" ]; then
+            echo "::error::لم أجد supabase/functions في $dir"
+            exit 1
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "مجلد المشروع: $dir"
+          ls "$dir/supabase/functions" | head -40
+
+      - name: تحقق من الأسرار
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "${SUPABASE_ACCESS_TOKEN:-}" ] || missing="$missing SUPABASE_ACCESS_TOKEN"
+          [ -n "${SUPABASE_PROJECT_REF:-}" ] || missing="$missing SUPABASE_PROJECT_REF"
+          if [ -n "$missing" ]; then
+            echo "::error::أسرار ناقصة في Settings → Secrets and variables → Actions:$missing"
+            exit 1
+          fi
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 3.7.0            # مثبّت: لا يتغيّر السلوك تحت أقدامنا
+
+      - name: ربط المشروع
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: supabase link --project-ref "$SUPABASE_PROJECT_REF" --yes
+
+      # نشر كل الدوال الموجودة في supabase/functions — لا الثلاث الجديدة وحدها.
+      - name: نشر كل الدوال
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: supabase functions deploy --yes
+
+      # الدوال العامة الثلاث: الويب هوك بلا JWT (يتحقق من التوقيع بنفسه)،
+      # والمهمة اليومية والرابط العام كذلك.
+      - name: تثبيت verify_jwt للدوال العامة
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          set -euo pipefail
+          supabase functions deploy whop-webhook --no-verify-jwt --yes
+          supabase functions deploy close_day --no-verify-jwt --yes
+          supabase functions deploy trip_share_view --no-verify-jwt --yes
+
+      - name: تحقق نهائي (كل الدوال)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          set -euo pipefail
+          list="$(supabase functions list)"
+          echo "$list"
+          missing=""
+          for d in supabase/functions/*/; do
+            f="$(basename "$d")"
+            [ "$f" = "_shared" ] && continue
+            echo "$list" | grep -qw "$f" || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::دوال غير منشورة:$missing"
+            exit 1
+          fi
+          echo "كل الدوال منشورة."
