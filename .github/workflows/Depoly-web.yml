@@ -28,19 +28,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # المستودع قد يحمل المشروع في جذره، أو داخل مجلد واحد (نتيجة فكّ ضغط الـzip).
-      # هذه الخطوة تجد مكان package.json وتعمل منه، فلا يفشل البناء بسبب مجلد زائد.
+      # المشروع قد يكون في الجذر، أو داخل مجلد، أو داخل zip مرفوع كما هو (GitHub لا يفكّ الضغط).
+      # هذه الخطوة تجد package.json في الحالات الثلاث وتعمل من مجلده.
       - name: حدد مجلد المشروع
         id: proj
         run: |
           set -euo pipefail
           dir="."
           if [ ! -f package.json ]; then
-            found="$(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -not -path './.git/*' -printf '%h\n' 2>/dev/null | sort -u | head -1)"
+            zipf="$(ls -1 *.zip 2>/dev/null | head -1 || true)"
+            if [ -n "$zipf" ]; then
+              echo "وجدت أرشيفًا في الجذر: $zipf — أستخرجه للبناء."
+              rm -rf .ci-project && mkdir -p .ci-project
+              unzip -q "$zipf" -d .ci-project
+            fi
+            found="$(find . -maxdepth 4 -name package.json -not -path '*/node_modules/*' -not -path './.git/*' -printf '%h\n' 2>/dev/null | sort -u | head -1)"
             if [ -n "$found" ]; then dir="$found"; fi
           fi
           if [ ! -f "$dir/package.json" ]; then
-            echo "::error::لم أجد package.json في المستودع. ارفع محتوى المشروع في جذر المستودع (package.json و package-lock.json و src ...)."
+            echo "::error::لم أجد package.json. ارفع محتوى المشروع (package.json و package-lock.json و src ...) أو ملف zip واحد للمشروع في الجذر."
             echo "ما وُجد في الجذر:"; ls -a | head -40
             exit 1
           fi
