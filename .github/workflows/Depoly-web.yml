@@ -28,14 +28,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # المستودع قد يحمل المشروع في جذره، أو داخل مجلد واحد (نتيجة فكّ ضغط الـzip).
+      # هذه الخطوة تجد مكان package.json وتعمل منه، فلا يفشل البناء بسبب مجلد زائد.
+      - name: حدد مجلد المشروع
+        id: proj
+        run: |
+          set -euo pipefail
+          dir="."
+          if [ ! -f package.json ]; then
+            found="$(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -not -path './.git/*' -printf '%h\n' 2>/dev/null | sort -u | head -1)"
+            if [ -n "$found" ]; then dir="$found"; fi
+          fi
+          if [ ! -f "$dir/package.json" ]; then
+            echo "::error::لم أجد package.json في المستودع. ارفع محتوى المشروع في جذر المستودع (package.json و package-lock.json و src ...)."
+            echo "ما وُجد في الجذر:"; ls -a | head -40
+            exit 1
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "مجلد المشروع: $dir"
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
+
+      - name: تثبيت الحزم من القفل
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::warning::لا يوجد package-lock.json — أستعمل npm install. الأفضل رفع القفل لتثبيت النسخ."
+            npm install --no-audit --no-fund
+          fi
 
       # مسار الصفحة: مستودع مشروع = /<repo>/ ، مستودع <user>.github.io أو نطاق مخصص = /
       # يمكن تجاوزه بمتغير المستودع VITE_BASE_PATH (Settings → Variables).
       - name: حدّد المسار الأساسي
+        working-directory: ${{ steps.proj.outputs.dir }}
         env:
           OVERRIDE: ${{ vars.VITE_BASE_PATH }}
         run: |
@@ -50,23 +80,27 @@ jobs:
           echo "VITE_BASE_PATH=$base" >> "$GITHUB_ENV"
           echo "base path = $base"
 
-      - name: تثبيت الحزم من القفل
-        run: npm ci
-
       - name: فحص الأنواع والاختبارات
+        working-directory: ${{ steps.proj.outputs.dir }}
         run: |
           npm run typecheck
           npm test
 
       - name: بناء الواجهة
+        working-directory: ${{ steps.proj.outputs.dir }}
         env:
+          # اختياري: إن ضبطتهما في Secrets يغلبان الملف. إن تركتهما فارغين يُستعمل .env.production المحفوظ.
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${VITE_SUPABASE_URL:-}" ] || [ -z "${VITE_SUPABASE_ANON_KEY:-}" ]; then
-            echo "::error::أضف VITE_SUPABASE_URL و VITE_SUPABASE_ANON_KEY في Settings → Secrets and variables → Actions"
-            exit 1
+            if [ ! -f .env.production ] || ! grep -q '^VITE_SUPABASE_URL=https://' .env.production; then
+              echo "::error::لا أسرار ولا .env.production صالح: اضبط VITE_SUPABASE_URL و VITE_SUPABASE_ANON_KEY في Settings → Secrets and variables → Actions"
+              exit 1
+            fi
+            echo "أستعمل .env.production المحفوظ (لا أسرار مضبوطة)."
+            unset VITE_SUPABASE_URL VITE_SUPABASE_ANON_KEY
           fi
           npm run build
           npm run check:secrets        # يفشل إن ظهر أي سرّ في dist
@@ -75,7 +109,7 @@ jobs:
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: dist
+          path: ${{ steps.proj.outputs.dir }}/dist
 
   deploy:
     needs: build
